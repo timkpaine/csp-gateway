@@ -30,6 +30,11 @@
     - [Server](#server-1)
   - [Credential Sources](#credential-sources)
   - [Authentication Flow](#authentication-flow)
+- [MountPrincipalMiddleware](#mountprincipalmiddleware)
+  - [Principal Store](#principal-store)
+  - [Credentials and Sessions](#credentials-and-sessions)
+  - [Principal Identity](#principal-identity)
+  - [Managing API Keys](#managing-api-keys)
 - [AuthFilterMiddleware](#authfiltermiddleware)
   - [Multiple Authentication Middlewares](#multiple-authentication-middlewares)
   - [Configuration](#configuration-9)
@@ -450,6 +455,88 @@ When a valid API key is provided:
 1. The UUID is set as a cookie for subsequent requests
 1. On logout, the UUID is removed from the identity store
 
+## MountPrincipalMiddleware
+
+`MountPrincipalMiddleware` authenticates each request as a principal: a person or a service account
+from a `PrincipalStore`. Each principal can hold any number of API keys, and the store keeps only a
+SHA-256 hash of each key. Routes can read the principal from `request.state.principal` and its
+identity dict from `request.state.identity`, which `AuthFilterMiddleware` and `Stage(owner=...)` use.
+
+Signing in with OIDC is planned for this middleware; today it accepts API keys and the session
+cookie created from one.
+
+### Principal Store
+
+```yaml
+modules:
+  mount_principal_middleware:
+    _target_: csp_gateway.MountPrincipalMiddleware
+    api_key_timeout: 12:00:00  # Session lifetime
+    store:
+      _target_: csp_gateway.PrincipalStore
+      path: /var/lib/my-gateway/principals.json  # Optional, for principals and keys added at runtime
+      principals:
+        - id: alice
+          name: Alice
+          groups: [ops]
+          attributes:
+            user: alice
+        - id: deploy-bot
+          kind: service
+      api_keys:
+        - principal_id: deploy-bot
+          name: ci
+          token: ${oc.env:DEPLOY_BOT_KEY}
+```
+
+Principals and keys listed in configuration cannot be removed, revoked, or rotated at runtime. A
+`token` given in configuration is hashed when the store loads and is never written anywhere. Entries
+added at runtime are kept in memory, and in the JSON file at `path` when it is set. The file holds
+hashes only and is written with mode `0600`. Keys added at runtime can belong to principals from
+configuration. A principal in the file whose id is already defined in configuration is ignored with a
+warning, together with its keys.
+
+### Credentials and Sessions
+
+A request authenticates with, in order of precedence:
+
+1. **Cookie**: a session cookie (default name: `token`) set by `/auth/login`
+1. **Query parameter**: `?token=your-api-key`
+1. **Header**: `token: your-api-key`
+
+`GET /auth/login?token=your-api-key` creates a session and sets its id as the cookie. The session lasts
+`api_key_timeout` and ends early if its key is revoked, expires, or its principal is removed. Keys
+sent in the query string or a header do not create sessions. `GET /auth/logout` ends the session.
+
+### Principal Identity
+
+`GET /auth/whoami` returns the caller's identity dict: the principal's `attributes`, plus `id`, `kind`,
+`name`, and `groups`, which take precedence over attributes of the same name. It never includes keys
+or hashes. Use `id` (or an attribute such as `user`) as the field for `AuthFilterMiddleware` and
+`Stage(owner=...)`:
+
+```python
+orders: Annotated[ts[Order], Stage(owner="id")] = None
+```
+
+### Managing API Keys
+
+The store's methods manage principals and keys at runtime:
+
+```python
+store = middleware.store
+store.add_principal(Principal(id="alerts", kind="service"))
+key, token = store.create_key("alerts", name="prod")  # token is returned only here
+new_key, new_token = store.rotate_key(key.key_id)  # revokes the old key
+store.revoke_key(new_key.key_id)
+store.keys_for("alerts")  # every key, including revoked ones
+```
+
+Generated keys start with `cgw_`. `key_id` is a public identifier that is safe to show and log.
+`rotate_key` refuses a key that is already revoked or expired. An `expires` time without a timezone
+is read as UTC. If a change cannot be written to `path`, it is undone and the error is raised. The
+exceptions are `revoke_key` and `remove_principal`, which stay in effect in memory.
+
 ## AuthFilterMiddleware
 
 `AuthFilterMiddleware` is a `GatewayModule` that filters REST API and WebSocket responses based on the authenticated user's identity. When a struct has an attribute matching an identity field (e.g., "user"), only records where that attribute matches the authenticated user's value are returned.
@@ -458,6 +545,7 @@ This middleware is designed to work with any authentication middleware that impl
 
 - `MountExternalAPIKeyMiddleware`
 - `MountOAuth2Middleware`
+- `MountPrincipalMiddleware`
 - `MountSimpleAuthMiddleware`
 
 ### Multiple Authentication Middlewares
